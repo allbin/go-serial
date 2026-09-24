@@ -5,6 +5,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -48,63 +49,34 @@ with real-time bidirectional communication. Features include:
 Example usage:
   serial connect /dev/ttyUSB0
   serial connect /dev/ttyUSB0 --baud 9600
-  serial connect /dev/ttyUSB0 --flow-control cts --initial-rts
-  serial connect /dev/ttyUSB0 --flow-control cts --initial-rts --cts-timeout 1000`,
+  serial connect /dev/ttyUSB0 --flow-control cts
+  serial connect /dev/ttyUSB0 --flow-control cts --cts-timeout 1000`,
 	Args: cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		portPath := args[0]
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if !isTerminal(os.Stdin) || !isTerminal(os.Stdout) {
+			return errors.New("connect is interactive and needs a terminal; use 'serial send --read' or 'serial read' instead")
+		}
 
-		// Get flags
-		baudRate, _ := cmd.Flags().GetInt("baud")
-		flowControl, _ := cmd.Flags().GetString("flow-control")
+		opts, err := portOptions(cmd)
+		if err != nil {
+			return err
+		}
 		ctsTimeoutMs, _ := cmd.Flags().GetInt("cts-timeout")
-		syncWrites, _ := cmd.Flags().GetBool("sync-writes")
-		initialRTS, _ := cmd.Flags().GetBool("initial-rts")
-
-		// Configure port options
-		opts := []serial.Option{
-			serial.WithBaudRate(baudRate),
-			serial.WithCTSTimeout(time.Duration(ctsTimeoutMs) * time.Millisecond),
-		}
-
-		// Configure write mode
-		if syncWrites {
-			fmt.Fprintf(os.Stderr, "[DEBUG] Sync writes enabled via flag\n")
+		opts = append(opts, serial.WithCTSTimeout(time.Duration(ctsTimeoutMs)*time.Millisecond))
+		if syncWrites, _ := cmd.Flags().GetBool("sync-writes"); syncWrites {
 			opts = append(opts, serial.WithSyncWrite())
-		} else {
-			fmt.Fprintf(os.Stderr, "[DEBUG] Sync writes disabled (default buffered)\n")
 		}
 
-		switch strings.ToLower(flowControl) {
-		case "cts":
-			opts = append(opts, serial.WithFlowControl(serial.FlowControlCTS))
-			if initialRTS {
-				opts = append(opts, serial.WithInitialRTS(true))
-			}
-		case "rtscts":
-			opts = append(opts, serial.WithFlowControl(serial.FlowControlRTSCTS))
-			if initialRTS {
-				opts = append(opts, serial.WithInitialRTS(true))
-			}
-		}
-
-		// Start the TUI
-		if err := runConnectTUI(portPath, opts...); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
+		return runConnectTUI(resolvePort(args[0]), opts...)
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(connectCmd)
 
-	// Add flags for serial configuration
-	connectCmd.Flags().IntP("baud", "b", 115200, "Baud rate (default: 115200)")
-	connectCmd.Flags().StringP("flow-control", "f", "none", "Flow control: none, cts, rtscts (default: none)")
-	connectCmd.Flags().IntP("cts-timeout", "t", 500, "CTS timeout in milliseconds (default: 500)")
+	addPortFlags(connectCmd)
+	connectCmd.Flags().IntP("cts-timeout", "t", 500, "CTS timeout in milliseconds")
 	connectCmd.Flags().Bool("sync-writes", false, "Enable synchronous writes (O_SYNC) for guaranteed transmission")
-	connectCmd.Flags().Bool("initial-rts", false, "Assert RTS on port open (required for CTS flow control)")
 }
 
 // connectModel represents the Bubble Tea model for the connect command
@@ -120,8 +92,6 @@ type connectModel struct {
 }
 
 func runConnectTUI(portPath string, opts ...serial.Option) error {
-	fmt.Fprintf(os.Stderr, "[DEBUG] Starting connect TUI\n")
-
 	// Create configuration from options to show in status bar
 	config := serial.DefaultConfig()
 	for _, opt := range opts {
@@ -158,7 +128,6 @@ func runConnectTUI(portPath string, opts ...serial.Option) error {
 	go func() {
 		port, err := serial.Open(portPath, opts...)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[ERROR] Failed to open port: %v\n", err)
 			p.Send(models.ConnectionStatusMsg{Connected: false, Error: err})
 			return
 		}
@@ -377,13 +346,6 @@ func (m *connectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					cmds = append(cmds, func() tea.Msg {
 						err := <-writeStatusCh
 						writtenTime := time.Now() // Capture when write completed
-
-						// Debug: Log any error
-						if err != nil {
-							fmt.Fprintf(os.Stderr, "[DEBUG] Write error: %v (type: %T)\n", err, err)
-						} else {
-							fmt.Fprintf(os.Stderr, "[DEBUG] Write succeeded\n")
-						}
 
 						// Send completion status with same sequence number
 						finalStatus := components.DataReceivedMsg{

@@ -382,7 +382,7 @@ Similar considerations apply to any device using event-driven CTS signaling:
 
 ## Implementation Status
 
-### Core Library - COMPLETED ✅
+### Core Library - COMPLETED
 
 - [x] **Serial Port Operations**: Clean, reliable UART communication with unix package integration
 - [x] **Flow Control**: Hardware CTS/RTS support with configurable timeouts
@@ -394,7 +394,7 @@ Similar considerations apply to any device using event-driven CTS signaling:
 - [x] **Error Handling**: Proper error types with context-aware messaging
 - [x] **Testing**: Unit tests covering configuration, I/O operations, USB features, modem signals, and edge cases
 
-### CLI Tool - COMPLETED ✅
+### CLI Tool - COMPLETED
 
 Professional command-line interface with interactive features:
 
@@ -407,6 +407,9 @@ Professional command-line interface with interactive features:
 - [x] **Interactive Terminal**: `serial connect` with real-time bidirectional communication
 - [x] **Flow Control Support**: Hardware CTS/RTS support with configurable timeouts
 - [x] **Advanced Features**: Synchronous writes, hex mode, timeout control
+- [x] **Request/Response**: `serial send --read/--until/--idle/--bytes` writes and reads the reply in one port open
+- [x] **Bounded Reads**: `serial read` stops on timeout, byte sequence, silence, or byte count
+- [x] **Agent Friendly**: global `--json`, non-TTY fallbacks, one-line errors on stderr, `serial install skill`
 
 ### Future Enhancements
 
@@ -417,42 +420,64 @@ Professional command-line interface with interactive features:
 
 ## CLI Tool Usage
 
+Ports can be given as a path (`/dev/ttyUSB0`) or a bare name (`ttyUSB0`). Every
+command that prints data accepts `--json`. Errors are one `error: ...` line on
+stderr with exit status 1.
+
 ```bash
 # Port discovery and management
 serial list                           # List available ports
-serial list --table --filter usb     # Styled table with USB metadata
-serial info /dev/ttyUSB0             # Show detailed USB device info
+serial list --table --filter usb      # Styled table with USB metadata
+serial list --json                    # All ports with USB metadata as JSON
+serial info /dev/ttyUSB0              # Show detailed USB device info
 
 # USB device management
-sudo serial reset /dev/ttyUSB0       # Reset USB device by port
-sudo serial reset --serial FT123456  # Reset USB device by serial number
+sudo serial reset /dev/ttyUSB0        # Reset USB device by port
+sudo serial reset --serial FT123456   # Reset USB device by serial number
 
 # Modem signal control and monitoring
-serial signals /dev/ttyUSB0          # Display current signal states
-serial monitor /dev/ttyUSB0          # Monitor signal changes
-serial monitor /dev/ttyUSB0 --signals cts,dsr  # Monitor specific signals
-serial rts /dev/ttyUSB0 high         # Set RTS high
-serial rts /dev/ttyUSB0 low          # Set RTS low
-serial dtr /dev/ttyUSB0 high         # Set DTR high
+serial signals /dev/ttyUSB0           # Display current signal states
+serial monitor /dev/ttyUSB0           # Monitor signal changes
+serial monitor ttyUSB0 --signals cts --duration 10s --json  # JSON event per line
+serial rts /dev/ttyUSB0 high          # Set RTS high
+serial dtr /dev/ttyUSB0 low           # Set DTR low
 
-# Data communication
-serial listen /dev/ttyUSB0           # Real-time data monitoring
-serial capture /dev/ttyUSB0 data.log # Capture data to file
-serial capture /dev/ttyUSB0 data.log --console  # Capture and display on console
-serial send "Hello World" /dev/ttyUSB0  # Send data to port
-echo "test" | serial send /dev/ttyUSB0   # Pipe data to port
+# Request/response (one port open, reply on stdout)
+serial send ttyUSB0 'AT\r' -e --until 'OK\r\n'   # -e interprets \r \n \t \0 \\ \xHH
+serial send ttyUSB0 --hex '01 03 00 00' --bytes 8 --hex-reply
+serial send ttyUSB0 'status\n' -e --read --json  # --read alone stops after 500ms of silence
+printf 'reboot\r' | serial send ttyUSB0         # Data from stdin, sent byte-exact
 
-# Interactive terminal
-serial connect /dev/ttyUSB0          # Bidirectional communication
-serial connect /dev/ttyUSB0 --flow-control cts --initial-rts
-serial connect /dev/ttyUSB0 --sync-writes --flow-control cts --initial-rts
+# Reading
+serial read ttyUSB0 --wait 10s        # Bounded read (default 5s)
+serial read ttyUSB0 --until 'login:' --wait 60s
+serial capture /dev/ttyUSB0 data.log --duration 5m  # Capture to file
+serial capture /dev/ttyUSB0 data.log --console      # Capture and echo to stdout
+serial listen /dev/ttyUSB0            # Real-time TUI; streams raw bytes when piped
+
+# Interactive terminal (requires a TTY)
+serial connect /dev/ttyUSB0           # Bidirectional communication
+serial connect /dev/ttyUSB0 --flow-control cts
+serial connect /dev/ttyUSB0 --sync-writes --flow-control cts
 
 # Connect UI features:
-# - Real-time TX status tracking: ENQUEUED → SENT (with timing in ms)
+# - Real-time TX status tracking: ENQUEUED -> SENT (with timing in ms)
 # - Visual feedback: Yellow (enqueued), Green (sent), Orange (timeout), Red (error)
 # - CTS flow control timing visibility for debugging
 # - Timeout messages show "MAY STILL SEND" (queued writes may complete after timeout)
 ```
+
+Enabling `--flow-control` asserts RTS on open automatically; pass
+`--initial-rts=false` to opt out. `send <data> <port>`, the old argument order,
+is still accepted.
+
+### Agent Integration
+
+`serial install skill` installs a skill that teaches coding agents how to use
+this CLI. It writes to `~/.claude/skills/serial/SKILL.md` (Claude Code) and
+`~/.codex/skills/serial/SKILL.md` (Codex) for each agent found on the machine,
+and reports each one as installed, updated, unchanged, or skipped. Re-run it
+after upgrading. The skill source is `cmd/skill.md`, embedded in the binary.
 
 #### Repository Structure
 
@@ -463,14 +488,19 @@ serial/
 ├── cmd/                     # CLI commands (Cobra)
 │   ├── connect.go           # Interactive terminal connection
 │   ├── info.go              # USB device information display
+│   ├── install_skill.go     # Agent skill installer (embeds skill.md)
 │   ├── list.go              # Port discovery and listing
 │   ├── listen.go            # Real-time data monitoring
+│   ├── read.go              # Bounded read
+│   ├── reader.go            # Shared read loop and stop conditions
 │   ├── reset.go             # USB device reset
-│   ├── send.go              # Send data to port
+│   ├── send.go              # Send data, optionally read the reply
+│   ├── skill.md             # Agent skill definition
 │   └── root.go              # CLI root configuration
 ├── cmd/serial/              # CLI application entry point
 │   └── main.go              # package main
 ├── internal/                # CLI-specific code (unexported)
+│   ├── skill/               # Installs SKILL.md for Claude Code and Codex
 │   └── tui/                 # Bubble Tea TUI components
 ├── port.go                  # Core serial port implementation
 ├── config.go                # Configuration and functional options
@@ -499,10 +529,11 @@ go get github.com/allbin/go-serial
 
 # CLI tool installation
 go install github.com/allbin/go-serial/cmd/serial@latest
+serial install skill   # optional: teach Claude Code / Codex to use the CLI
 
 # Development usage
 go run ./cmd/serial list --table --filter usb
-go run ./cmd/serial connect /dev/ttyUSB0 --flow-control cts --initial-rts
+go run ./cmd/serial connect /dev/ttyUSB0 --flow-control cts
 ```
 
 ---

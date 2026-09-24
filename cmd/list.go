@@ -6,6 +6,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/allbin/go-serial"
@@ -27,32 +28,42 @@ This command scans for communication-capable serial devices including:
 - And other platform-specific serial devices
 
 Virtual terminals and pseudo-terminals are excluded from the listing.`,
-	Run: func(cmd *cobra.Command, args []string) {
+	Example: `  serial list
+  serial list --table --filter usb
+  serial list --json`,
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
 		ports, err := serial.ListPorts()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error listing ports: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("list ports: %w", err)
 		}
 
-		if len(ports) == 0 {
-			fmt.Println("No serial ports found")
-			return
-		}
-
-		// Get filter flag
 		filterType, _ := cmd.Flags().GetString("filter")
 		tableFormat, _ := cmd.Flags().GetBool("table")
+		filteredPorts, err := filterPorts(ports, filterType)
+		if err != nil {
+			return err
+		}
 
-		// Filter ports if requested
-		filteredPorts := filterPorts(ports, filterType)
+		if jsonOutput {
+			infos := make([]*serial.PortInfo, 0, len(filteredPorts))
+			for _, port := range filteredPorts {
+				info, err := serial.GetPortInfo(port)
+				if err != nil {
+					info = &serial.PortInfo{Path: port, Name: filepath.Base(port)}
+				}
+				infos = append(infos, info)
+			}
+			return printJSON(cmd.OutOrStdout(), infos)
+		}
 
 		if len(filteredPorts) == 0 {
 			if filterType != "" {
-				fmt.Printf("No serial ports found matching filter: %s\n", filterType)
+				fmt.Fprintf(os.Stderr, "No serial ports found matching filter: %s\n", filterType)
 			} else {
-				fmt.Println("No serial ports found")
+				fmt.Fprintln(os.Stderr, "No serial ports found")
 			}
-			return
+			return nil
 		}
 
 		if tableFormat {
@@ -60,27 +71,26 @@ Virtual terminals and pseudo-terminals are excluded from the listing.`,
 		} else {
 			renderSimple(filteredPorts)
 		}
+		return nil
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(listCmd)
 
-	// Here you will define your flags and configuration settings.
-
-	// Cobra supports Persistent Flags which will work for this command
-	// and all subcommands, e.g.:
-	// listCmd.PersistentFlags().String("foo", "", "A help for foo")
-
-	// Add flags for filtering and table format
 	listCmd.Flags().StringP("filter", "f", "", "Filter by port type: usb, standard, arm, all")
 	listCmd.Flags().BoolP("table", "t", false, "Display output in a styled table format")
 }
 
 // filterPorts filters the port list based on the specified filter type
-func filterPorts(ports []string, filterType string) []string {
-	if filterType == "" || filterType == "all" {
-		return ports
+func filterPorts(ports []string, filterType string) ([]string, error) {
+	filterType = strings.ToLower(filterType)
+	switch filterType {
+	case "", "all":
+		return ports, nil
+	case "usb", "standard", "arm":
+	default:
+		return nil, fmt.Errorf("invalid --filter %q (valid: usb, standard, arm, all)", filterType)
 	}
 
 	var filtered []string
@@ -91,7 +101,7 @@ func filterPorts(ports []string, filterType string) []string {
 		}
 
 		name := strings.ToLower(info.Name)
-		switch strings.ToLower(filterType) {
+		switch filterType {
 		case "usb":
 			if strings.HasPrefix(name, "ttyusb") || strings.HasPrefix(name, "ttyacm") {
 				filtered = append(filtered, port)
@@ -106,7 +116,7 @@ func filterPorts(ports []string, filterType string) []string {
 			}
 		}
 	}
-	return filtered
+	return filtered, nil
 }
 
 // renderTable renders the port list in a styled static table format

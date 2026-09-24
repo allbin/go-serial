@@ -5,7 +5,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/allbin/go-serial"
 	"github.com/spf13/cobra"
@@ -19,10 +18,6 @@ var signalsCmd = &cobra.Command{
 
 Shows the state of CTS, DSR, RI, DCD, RTS, and DTR signals for the specified port.
 
-Examples:
-  serial signals /dev/ttyUSB0
-  serial signals /dev/ttyACM0
-
 Signal meanings:
   CTS - Clear To Send (input)
   DSR - Data Set Ready (input)
@@ -30,21 +25,24 @@ Signal meanings:
   DCD - Data Carrier Detect (input)
   RTS - Request To Send (output)
   DTR - Data Terminal Ready (output)`,
+	Example: `  serial signals /dev/ttyUSB0
+  serial signals ttyACM0 --json`,
 	Args: cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		portPath := args[0]
+	RunE: func(cmd *cobra.Command, args []string) error {
+		portPath := resolvePort(args[0])
 
 		port, err := serial.Open(portPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error opening port: %v\n", err)
-			os.Exit(1)
+			return err
 		}
 		defer port.Close()
 
 		signals, err := port.GetModemSignals()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error reading modem signals: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("read modem signals: %w", err)
+		}
+		if jsonOutput {
+			return printJSON(cmd.OutOrStdout(), signals)
 		}
 
 		fmt.Printf("Modem Signals for %s:\n\n", portPath)
@@ -54,6 +52,7 @@ Signal meanings:
 		fmt.Printf("  DCD (Data Carrier Detect): %s\n", formatSignalState(signals.DCD))
 		fmt.Printf("  RTS (Request To Send):     %s\n", formatSignalState(signals.RTS))
 		fmt.Printf("  DTR (Data Terminal Ready): %s\n", formatSignalState(signals.DTR))
+		return nil
 	},
 }
 

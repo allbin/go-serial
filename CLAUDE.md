@@ -38,6 +38,14 @@ This is a Go package for serial communication (`github.com/allbin/serial`) using
 - `cobra-cli add <subcommand> -p <parentCommand>` - Add a subcommand to an existing parent command
 - All CLI code goes in the `cmd/` directory following Cobra conventions
 - Use the library functions from the root package in CLI commands
+- Every command needs `Long` and `Example`, returns errors from `RunE` (root prints them), and honours the global `--json` flag when it prints data
+- Commands that open a port for I/O use `addPortFlags`/`portOptions` and `resolvePort` from `cmd/helpers.go`; bounded reads go through `readStream` in `cmd/reader.go`
+
+### Agent Skill
+
+- `cmd/skill.md` is the agent skill, embedded in the binary and installed by `serial install skill`
+- It covers what `--help` cannot: which command fits which job, hardware gotchas. Leave flag listings to `--help`
+- Update `cmd/skill.md` when commands or behaviour change, then run `go run ./cmd/serial install skill`
 
 ## Architecture Principles
 

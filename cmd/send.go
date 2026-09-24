@@ -6,219 +6,233 @@ package cmd
 import (
 	"bufio"
 	"context"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/allbin/go-serial"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 )
 
 // sendCmd represents the send command
 var sendCmd = &cobra.Command{
-	Use:   "send [data] <port>",
-	Short: "Send data to a serial port",
-	Long: `Send data to a serial port with configurable options.
+	Use:   "send <port> [data]",
+	Short: "Send data to a serial port, optionally reading the reply",
+	Long: `Send data to a serial port, and with --read, read the reply on the same open.
 
-This command sends data to the specified serial port. Data can be provided as:
-- Command line argument: send "Hello World" /dev/ttyUSB0
-- From stdin (pipe): echo "test data" | serial send /dev/ttyUSB0
-- Interactive mode: serial send /dev/ttyUSB0 (prompts for input)
+Data comes from the argument, or from stdin when it is piped. With neither, a
+terminal user is prompted for it.
 
-Features include:
-- Multiple input methods (argument, stdin, interactive)
-- Configurable baud rate and flow control
-- Automatic line endings (--newline flag)
-- Hex input support (--hex flag)
-- Connection status feedback with styled output
+Data is sent as given. -e interprets escapes (\r \n \t \0 \\ \xHH), --hex
+takes hex digits ("48 65 6c" or "0x48656c"), and --newline appends \n.
 
-Example usage:
-  serial send "Hello World" /dev/ttyUSB0
-  serial send "AT+GMR" /dev/ttyUSB0 --newline
-  echo "test" | serial send /dev/ttyUSB0
-  serial send /dev/ttyUSB0  # Interactive mode`,
-	Args: cobra.MinimumNArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		var data string
-		var portPath string
+--read reads the reply after the write, flushing stale input first. Reading
+stops at the first of --wait (default 2s), --until, --idle or --bytes; with no
+--until, --idle or --bytes it stops after 500ms of silence. The reply goes to
+stdout (--hex-reply for hex) and a one-line summary to stderr. Setting any
+reading flag implies --read.
 
-		// Parse arguments: either "send data port" or "send port"
-		if len(args) == 1 {
-			portPath = args[0]
-			// Check if we have stdin data
-			stat, err := os.Stdin.Stat()
-			if err != nil || (stat.Mode()&os.ModeCharDevice) != 0 {
-				// No pipe input, use interactive mode
-				data = promptForData()
-			} else {
-				// Read from stdin
-				stdinData, err := io.ReadAll(os.Stdin)
-				if err != nil {
-					fmt.Fprintf(os.Stderr, "Error reading from stdin: %v\n", err)
-					os.Exit(1)
-				}
-				data = strings.TrimRight(string(stdinData), "\r\n")
-			}
-		} else {
-			data = args[0]
-			portPath = args[1]
-		}
+Exits non-zero when --until or --bytes was given and not met.
 
-		// Get flags
-		baudRate, _ := cmd.Flags().GetInt("baud")
-		flowControl, _ := cmd.Flags().GetString("flow-control")
-		addNewline, _ := cmd.Flags().GetBool("newline")
-		hexMode, _ := cmd.Flags().GetBool("hex")
-		timeout, _ := cmd.Flags().GetDuration("timeout")
-		initialRTS, _ := cmd.Flags().GetBool("initial-rts")
+The old argument order 'send <data> <port>' is still accepted.`,
+	Example: `  # AT command with CR, wait for the final OK
+  serial send ttyUSB0 'AT+GMR\r' -e --until 'OK\r\n'
 
-		// Configure port options
-		opts := []serial.Option{
-			serial.WithBaudRate(baudRate),
-		}
+  # binary request, read the 8-byte response as hex
+  serial send /dev/ttyUSB0 --hex '01 03 00 00 00 02 c4 0b' --bytes 8 --hex-reply
 
-		switch strings.ToLower(flowControl) {
-		case "cts":
-			opts = append(opts, serial.WithFlowControl(serial.FlowControlCTS))
-			if initialRTS {
-				opts = append(opts, serial.WithInitialRTS(true))
-			}
-		case "rtscts":
-			opts = append(opts, serial.WithFlowControl(serial.FlowControlRTSCTS))
-			if initialRTS {
-				opts = append(opts, serial.WithInitialRTS(true))
-			}
-		}
+  # fire and forget, data from a pipe
+  printf 'reboot\r' | serial send ttyACM0
 
-		// Process data based on flags
-		if hexMode {
-			processedData, err := parseHexString(data)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Invalid hex data: %v\n", err)
-				os.Exit(1)
-			}
-			data = processedData
-		}
-
-		if addNewline && !hexMode {
-			data += "\n"
-		}
-
-		// Send the data
-		if err := sendData(portPath, data, timeout, opts...); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
-	},
+  # machine-readable
+  serial send ttyUSB0 'status\n' -e --read --json`,
+	Args: cobra.RangeArgs(1, 2),
+	RunE: runSend,
 }
 
 func init() {
 	rootCmd.AddCommand(sendCmd)
 
-	// Add flags for serial configuration and send options
-	sendCmd.Flags().IntP("baud", "b", 115200, "Baud rate (default: 115200)")
-	sendCmd.Flags().StringP("flow-control", "f", "none", "Flow control: none, cts, rtscts (default: none)")
-	sendCmd.Flags().BoolP("newline", "n", false, "Add newline character to the end of data")
-	sendCmd.Flags().BoolP("hex", "x", false, "Interpret data as hexadecimal (e.g., '48656c6c6f' for 'Hello')")
-	sendCmd.Flags().DurationP("timeout", "t", 5*time.Second, "Timeout for sending data (default: 5s)")
-	sendCmd.Flags().Bool("initial-rts", false, "Assert RTS on port open (required for CTS flow control)")
+	addPortFlags(sendCmd)
+	sendCmd.Flags().BoolP("newline", "n", false, "append \\n to the data")
+	sendCmd.Flags().BoolP("escapes", "e", false, `interpret escapes in the data: \r \n \t \0 \\ \xHH`)
+	sendCmd.Flags().BoolP("hex", "x", false, "data is hex digits (e.g. '48656c6c6f' for 'Hello')")
+	sendCmd.Flags().DurationP("timeout", "t", 5*time.Second, "timeout for the write, including waiting for CTS")
+
+	sendCmd.Flags().BoolP("read", "r", false, "read the reply after sending")
+	addReadFlags(sendCmd, 2*time.Second)
+	sendCmd.Flags().Bool("hex-reply", false, "print the reply as space-separated hex")
 }
 
-func promptForData() string {
-	// Styled prompt
-	promptStyle := lipgloss.NewStyle().
-		Bold(true).
-		Foreground(lipgloss.Color("99"))
+// defaultReplyIdle ends a --read that has no other stop condition.
+const defaultReplyIdle = 500 * time.Millisecond
 
-	fmt.Print(promptStyle.Render("Enter data to send: "))
-
-	scanner := bufio.NewScanner(os.Stdin)
-	if scanner.Scan() {
-		return scanner.Text()
-	}
-	return ""
+// sendReport is the --json output of send.
+type sendReport struct {
+	Port  string      `json:"port"`
+	Sent  int         `json:"sent"`
+	Reply *readReport `json:"reply,omitempty"`
 }
 
-func parseHexString(hexStr string) (string, error) {
-	// Remove common hex prefixes and whitespace
-	hexStr = strings.ReplaceAll(hexStr, " ", "")
-	hexStr = strings.ReplaceAll(hexStr, "0x", "")
-	hexStr = strings.ReplaceAll(hexStr, "0X", "")
+func runSend(cmd *cobra.Command, args []string) error {
+	portArg, data, err := sendArgs(args)
+	if err != nil {
+		return err
+	}
+	portPath := resolvePort(portArg)
 
-	if len(hexStr)%2 != 0 {
-		return "", fmt.Errorf("hex string must have even length")
+	payload, err := encodePayload(cmd, data)
+	if err != nil {
+		return err
 	}
 
-	var result strings.Builder
-	for i := 0; i < len(hexStr); i += 2 {
-		hexByte := hexStr[i : i+2]
-		var b byte
-		if _, err := fmt.Sscanf(hexByte, "%x", &b); err != nil {
-			return "", fmt.Errorf("invalid hex byte '%s': %v", hexByte, err)
+	opts, err := portOptions(cmd)
+	if err != nil {
+		return err
+	}
+	timeout, _ := cmd.Flags().GetDuration("timeout")
+
+	read, _ := cmd.Flags().GetBool("read")
+	for _, name := range []string{"wait", "until", "idle", "bytes", "hex-reply"} {
+		read = read || cmd.Flags().Changed(name)
+	}
+	var spec readSpec
+	if read {
+		if spec, err = parseReadSpec(cmd); err != nil {
+			return err
 		}
-		result.WriteByte(b)
+		if len(spec.until) == 0 && spec.idle == 0 && spec.bytes == 0 {
+			spec.idle = defaultReplyIdle
+		}
+		opts = append(opts, serial.WithReadTimeout(readPoll))
 	}
 
-	return result.String(), nil
-}
-
-func sendData(portPath, data string, timeout time.Duration, opts ...serial.Option) error {
-	// Styled output
-	infoStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("99")).
-		Bold(true)
-
-	successStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("40")).
-		Bold(true)
-
-	errorStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("196")).
-		Bold(true)
-
-	// Show connection attempt
-	fmt.Printf("%s Opening %s...\n", infoStyle.Render("⚡"), portPath)
-
-	// Open serial port
 	port, err := serial.Open(portPath, opts...)
 	if err != nil {
-		return fmt.Errorf("%s %v", errorStyle.Render("✗"), err)
+		return err
 	}
 	defer port.Close()
 
-	fmt.Printf("%s Connected successfully\n", successStyle.Render("✓"))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	// Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	// Send data
-	fmt.Printf("%s Sending %d bytes...\n", infoStyle.Render("📤"), len(data))
-
-	n, err := port.WriteContext(ctx, []byte(data))
-	if err != nil {
-		return fmt.Errorf("%s failed to send data: %v", errorStyle.Render("✗"), err)
-	}
-
-	fmt.Printf("%s Successfully sent %d bytes\n", successStyle.Render("✓"), n)
-
-	// Show data preview (first 50 chars)
-	preview := data
-	if len(preview) > 50 {
-		preview = preview[:50] + "..."
-	}
-	// Replace non-printable characters for display
-	preview = strings.Map(func(r rune) rune {
-		if r < 32 || r > 126 {
-			return '·'
+	if read {
+		// Anything already buffered predates the request; it is not the reply.
+		if err := port.FlushInput(); err != nil {
+			return fmt.Errorf("flush input: %w", err)
 		}
-		return r
-	}, preview)
+	}
 
-	fmt.Printf("%s Data: %s\n", infoStyle.Render("📋"), preview)
+	writeCtx, cancel := context.WithTimeout(ctx, timeout)
+	n, err := port.WriteContext(writeCtx, payload)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("write to %s: %w", portPath, err)
+	}
+	if !jsonOutput {
+		fmt.Fprintf(cmd.ErrOrStderr(), "sent %d bytes to %s\n", n, portPath)
+	}
 
-	return nil
+	report := sendReport{Port: portPath, Sent: n}
+	if !read {
+		if jsonOutput {
+			return printJSON(cmd.OutOrStdout(), report)
+		}
+		return nil
+	}
+
+	asHex, _ := cmd.Flags().GetBool("hex-reply")
+	onChunk, done := chunkWriter(cmd.OutOrStdout(), asHex)
+	if jsonOutput {
+		onChunk, done = func([]byte) error { return nil }, func() {}
+	}
+	reply, err := readStream(ctx, port, spec, jsonOutput, onChunk)
+	done()
+	if err != nil {
+		return err
+	}
+
+	if jsonOutput {
+		report.Reply = &reply
+		if err := printJSON(cmd.OutOrStdout(), report); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(cmd.ErrOrStderr(), "read %d bytes (%s after %d ms)\n", reply.Bytes, reply.Reason, reply.ElapsedMs)
+	}
+	return spec.unmet(reply)
+}
+
+// sendArgs splits the arguments into port and data. The documented order is
+// "<port> [data]"; the older "<data> <port>" is recognised when only the
+// second argument names a device. A missing data argument is read from stdin,
+// or prompted for on a terminal.
+func sendArgs(args []string) (port, data string, err error) {
+	if len(args) == 2 {
+		if !isDevice(args[0]) && isDevice(args[1]) {
+			return args[1], args[0], nil
+		}
+		return args[0], args[1], nil
+	}
+
+	if isTerminal(os.Stdin) {
+		fmt.Fprint(os.Stderr, "Enter data to send: ")
+		scanner := bufio.NewScanner(os.Stdin)
+		scanner.Scan()
+		return args[0], scanner.Text(), scanner.Err()
+	}
+	stdin, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return "", "", fmt.Errorf("read stdin: %w", err)
+	}
+	if len(stdin) == 0 {
+		return "", "", fmt.Errorf("no data to send: pass it as an argument or pipe it on stdin")
+	}
+	return args[0], string(stdin), nil
+}
+
+// encodePayload applies --hex, --escapes and --newline to data.
+func encodePayload(cmd *cobra.Command, data string) ([]byte, error) {
+	hexMode, _ := cmd.Flags().GetBool("hex")
+	escapes, _ := cmd.Flags().GetBool("escapes")
+	newline, _ := cmd.Flags().GetBool("newline")
+
+	var err error
+	switch {
+	case hexMode && escapes:
+		return nil, fmt.Errorf("--hex and --escapes cannot be combined")
+	case hexMode:
+		if data, err = parseHexString(data); err != nil {
+			return nil, fmt.Errorf("invalid hex data: %w", err)
+		}
+	case escapes:
+		if data, err = unescape(data); err != nil {
+			return nil, err
+		}
+	}
+	if newline {
+		data += "\n"
+	}
+	if data == "" {
+		return nil, fmt.Errorf("no data to send")
+	}
+	return []byte(data), nil
+}
+
+// parseHexString decodes hex digits, ignoring whitespace and 0x prefixes.
+func parseHexString(hexStr string) (string, error) {
+	hexStr = strings.Join(strings.Fields(hexStr), "")
+	hexStr = strings.ReplaceAll(hexStr, "0x", "")
+	hexStr = strings.ReplaceAll(hexStr, "0X", "")
+
+	b, err := hex.DecodeString(hexStr)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }

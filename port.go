@@ -66,12 +66,12 @@ const (
 
 // ModemSignals represents modem control signal states
 type ModemSignals struct {
-	CTS bool // Clear To Send
-	DSR bool // Data Set Ready
-	RI  bool // Ring Indicator
-	DCD bool // Data Carrier Detect
-	RTS bool // Request To Send
-	DTR bool // Data Terminal Ready
+	CTS bool `json:"cts"` // Clear To Send
+	DSR bool `json:"dsr"` // Data Set Ready
+	RI  bool `json:"ri"`  // Ring Indicator
+	DCD bool `json:"dcd"` // Data Carrier Detect
+	RTS bool `json:"rts"` // Request To Send
+	DTR bool `json:"dtr"` // Data Terminal Ready
 }
 
 // SignalMask identifies which signals to monitor

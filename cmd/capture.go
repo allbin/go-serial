@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -22,131 +21,94 @@ var captureCmd = &cobra.Command{
 	Short: "Capture serial data to a file",
 	Long: `Capture incoming serial data to a file for later parsing.
 
-Reads ASCII data from the specified serial port and writes it directly to
-the output file. Runs continuously until interrupted (Ctrl+C).
+Writes the raw bytes received on the port to the output file until --duration
+elapses or the command is interrupted (Ctrl+C). The file is opened in append
+mode, so captures can be resumed without overwriting existing data.
 
-The output file is opened in append mode, allowing you to resume captures
-without overwriting existing data.
-
-Example usage:
-  serial capture /dev/ttyUSB0 data.log
-  serial capture /dev/ttyUSB0 output.txt --baud 9600
+A summary is printed to stderr at the end, or to stdout as JSON with --json.`,
+	Example: `  serial capture /dev/ttyUSB0 data.log
+  serial capture ttyUSB0 boot.log --duration 30s
   serial capture /dev/ttyUSB0 capture.log --console
-  serial capture /dev/ttyUSB0 capture.log --flow-control cts --initial-rts -c`,
+  serial capture /dev/ttyUSB0 capture.log --flow-control cts`,
 	Args: cobra.ExactArgs(2),
-	Run: func(cmd *cobra.Command, args []string) {
-		portPath := args[0]
-		outputPath := args[1]
-
-		// Get flags
-		baudRate, _ := cmd.Flags().GetInt("baud")
-		flowControl, _ := cmd.Flags().GetString("flow-control")
-		initialRTS, _ := cmd.Flags().GetBool("initial-rts")
-		bufferSize, _ := cmd.Flags().GetInt("buffer")
+	RunE: func(cmd *cobra.Command, args []string) error {
+		opts, err := portOptions(cmd)
+		if err != nil {
+			return err
+		}
+		duration, _ := cmd.Flags().GetDuration("duration")
+		if duration < 0 {
+			return fmt.Errorf("--duration must not be negative")
+		}
 		showConsole, _ := cmd.Flags().GetBool("console")
-
-		// Configure port options
-		opts := []serial.Option{
-			serial.WithBaudRate(baudRate),
-		}
-
-		switch strings.ToLower(flowControl) {
-		case "cts":
-			opts = append(opts, serial.WithFlowControl(serial.FlowControlCTS))
-			if initialRTS {
-				opts = append(opts, serial.WithInitialRTS(true))
-			}
-		case "rtscts":
-			opts = append(opts, serial.WithFlowControl(serial.FlowControlRTSCTS))
-			if initialRTS {
-				opts = append(opts, serial.WithInitialRTS(true))
-			}
-		}
-
-		if err := runCapture(portPath, outputPath, bufferSize, showConsole, opts...); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
-		}
+		return runCapture(cmd, resolvePort(args[0]), args[1], duration, showConsole, opts)
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(captureCmd)
 
-	captureCmd.Flags().IntP("baud", "b", 115200, "Baud rate")
-	captureCmd.Flags().StringP("flow-control", "f", "none", "Flow control: none, cts, rtscts")
-	captureCmd.Flags().Bool("initial-rts", false, "Assert RTS on port open")
-	captureCmd.Flags().Int("buffer", 4096, "Read buffer size")
-	captureCmd.Flags().BoolP("console", "c", false, "Display incoming data on console while capturing")
+	addPortFlags(captureCmd)
+	captureCmd.Flags().DurationP("duration", "d", 0, "stop after this long (0 = until interrupted)")
+	captureCmd.Flags().BoolP("console", "c", false, "also write incoming data to stdout")
+	captureCmd.Flags().Int("buffer", 4096, "read buffer size")
+	_ = captureCmd.Flags().MarkDeprecated("buffer", "the buffer size is fixed and this flag is ignored")
 }
 
-func runCapture(portPath, outputPath string, bufferSize int, showConsole bool, opts ...serial.Option) error {
-	// Open serial port
-	port, err := serial.Open(portPath, opts...)
+// captureReport is the --json output of capture.
+type captureReport struct {
+	Port      string `json:"port"`
+	File      string `json:"file"`
+	Bytes     int    `json:"bytes"`
+	Reason    string `json:"reason"`
+	ElapsedMs int64  `json:"elapsed_ms"`
+}
+
+func runCapture(cmd *cobra.Command, portPath, outputPath string, duration time.Duration, showConsole bool, opts []serial.Option) error {
+	port, err := serial.Open(portPath, append(opts, serial.WithReadTimeout(readPoll))...)
 	if err != nil {
-		return fmt.Errorf("failed to open port: %w", err)
+		return err
 	}
 	defer port.Close()
 
-	// Open output file in append mode
 	file, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
-		return fmt.Errorf("failed to open output file: %w", err)
+		return fmt.Errorf("open output file: %w", err)
 	}
 	defer file.Close()
 
-	// Setup signal handling for clean shutdown
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-
-	go func() {
-		<-sigChan
-		fmt.Fprintf(os.Stderr, "\nReceived interrupt signal, shutting down...\n")
-		cancel()
-	}()
-
-	fmt.Fprintf(os.Stderr, "Capturing data from %s to %s\n", portPath, outputPath)
-	if showConsole {
-		fmt.Fprintf(os.Stderr, "Console display enabled\n")
+	stderr := cmd.ErrOrStderr()
+	if !jsonOutput {
+		fmt.Fprintf(stderr, "Capturing %s to %s (Ctrl+C to stop)\n", portPath, outputPath)
 	}
-	fmt.Fprintf(os.Stderr, "Press Ctrl+C to stop\n\n")
 
-	// Read and write loop
-	buffer := make([]byte, bufferSize)
-	bytesWritten := int64(0)
-	startTime := time.Now()
-
-	for {
-		select {
-		case <-ctx.Done():
-			duration := time.Since(startTime)
-			fmt.Fprintf(os.Stderr, "\nCapture complete: %d bytes written in %v\n", bytesWritten, duration.Round(time.Millisecond))
-			return nil
-		default:
-			n, err := port.ReadContext(ctx, buffer)
-			if err != nil {
-				if ctx.Err() != nil {
-					// Context cancelled, clean shutdown
-					return nil
-				}
-				return fmt.Errorf("read error: %w", err)
-			}
-
-			if n > 0 {
-				written, err := file.Write(buffer[:n])
-				if err != nil {
-					return fmt.Errorf("write error: %w", err)
-				}
-				bytesWritten += int64(written)
-
-				// Display on console if enabled
-				if showConsole {
-					os.Stdout.Write(buffer[:n])
-				}
-			}
+	onChunk := func(b []byte) error {
+		if _, err := file.Write(b); err != nil {
+			return fmt.Errorf("write %s: %w", outputPath, err)
 		}
+		if showConsole && !jsonOutput {
+			_, err := cmd.OutOrStdout().Write(b)
+			return err
+		}
+		return nil
 	}
+	report, err := readStream(ctx, port, readSpec{wait: duration}, false, onChunk)
+	if err != nil {
+		return err
+	}
+
+	if jsonOutput {
+		return printJSON(cmd.OutOrStdout(), captureReport{
+			Port:      portPath,
+			File:      outputPath,
+			Bytes:     report.Bytes,
+			Reason:    report.Reason,
+			ElapsedMs: report.ElapsedMs,
+		})
+	}
+	fmt.Fprintf(stderr, "Captured %d bytes in %v\n", report.Bytes, time.Duration(report.ElapsedMs)*time.Millisecond)
+	return nil
 }

@@ -6,7 +6,6 @@ package cmd
 import (
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/allbin/go-serial"
 	"github.com/spf13/cobra"
@@ -40,39 +39,34 @@ Examples:
 		}
 		return nil
 	},
-	Run: func(cmd *cobra.Command, args []string) {
-		// Check if usbreset is available
+	RunE: func(cmd *cobra.Command, args []string) error {
 		if !serial.IsUSBResetAvailable() {
-			fmt.Fprintln(os.Stderr, "Error: usbreset utility not available")
-			fmt.Fprintln(os.Stderr, "Install with: sudo apt-get install usbutils")
-			os.Exit(1)
+			return errors.New("usbreset utility not available (install the usbutils package)")
 		}
 
 		serialFlag, _ := cmd.Flags().GetString("serial")
 
+		var target string
 		var err error
 		if serialFlag != "" {
-			// Reset by serial number
-			fmt.Printf("Resetting USB device with serial: %s\n", serialFlag)
+			target = serialFlag
 			err = serial.ResetUSBDeviceBySerial(serialFlag)
 		} else {
-			// Reset by port path
-			portPath := args[0]
-			fmt.Printf("Resetting USB device: %s\n", portPath)
-			err = serial.ResetUSBDevice(portPath)
+			target = resolvePort(args[0])
+			err = serial.ResetUSBDevice(target)
 		}
-
+		if errors.Is(err, serial.ErrUSBInfoNotAvailable) {
+			return fmt.Errorf("%s does not appear to be a USB device: %w", target, err)
+		}
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			if errors.Is(err, serial.ErrUSBInfoNotAvailable) {
-				fmt.Fprintln(os.Stderr, "This device does not appear to be a USB device")
-			}
-			os.Exit(1)
+			return fmt.Errorf("reset %s: %w", target, err)
 		}
 
-		fmt.Println("USB device reset successfully")
-		fmt.Println("Device will re-enumerate (port path may change)")
-		fmt.Println("\nUse 'serial list --table' to see updated device list")
+		if jsonOutput {
+			return printJSON(cmd.OutOrStdout(), map[string]any{"target": target, "reset": true})
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Reset %s; the device will re-enumerate and its port path may change\n", target)
+		return nil
 	},
 }
 

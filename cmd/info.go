@@ -5,7 +5,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/allbin/go-serial"
 	"github.com/spf13/cobra"
@@ -17,20 +16,20 @@ var infoCmd = &cobra.Command{
 	Short: "Display detailed information about a serial port",
 	Long: `Display detailed information about a serial port including USB metadata.
 
-Examples:
-  serial info /dev/ttyUSB0
-  serial info /dev/ttyACM0
-
 For USB devices, this displays vendor/product IDs, serial numbers, interface
 numbers, and other USB-specific metadata extracted from sysfs.`,
+	Example: `  serial info /dev/ttyUSB0
+  serial info ttyACM0 --json`,
 	Args: cobra.ExactArgs(1),
-	Run: func(cmd *cobra.Command, args []string) {
-		portPath := args[0]
+	RunE: func(cmd *cobra.Command, args []string) error {
+		portPath := resolvePort(args[0])
 
 		info, err := serial.GetPortInfo(portPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error getting port info: %v\n", err)
-			os.Exit(1)
+			return fmt.Errorf("%s: %w", portPath, err)
+		}
+		if jsonOutput {
+			return printJSON(cmd.OutOrStdout(), info)
 		}
 
 		fmt.Printf("Port Information: %s\n\n", info.Path)
@@ -65,6 +64,7 @@ numbers, and other USB-specific metadata extracted from sysfs.`,
 				fmt.Printf("  Product:      %s\n", info.Product)
 			}
 		}
+		return nil
 	},
 }
 
